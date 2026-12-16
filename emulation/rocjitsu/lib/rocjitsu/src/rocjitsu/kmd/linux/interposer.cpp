@@ -4423,6 +4423,10 @@ static std::optional<dev_t> synthetic_alias_for_host_drm(dev_t device);
 static std::optional<Sysfs::GpuInfo>
 interposer_gpu_info_for(const InterposerContext::DrmFileToken &file);
 
+// Sparse body for the synthetic DRM scratch fd; large enough for any
+// client window (doorbell pages, GEM scratch mappings) at a 16K host page size.
+constexpr off_t kDrmScratchBackingSize = static_cast<off_t>(8) << 20;
+
 struct SyntheticDrmOpenResult {
   bool handled = false;
   int fd = -1;
@@ -4505,6 +4509,17 @@ static SyntheticDrmOpenResult open_synthetic_drm_fd(const char *path) {
   const int drm_fd = rocjitsu::create_scratch_fd("rocjitsu_drm");
   if (drm_fd < 0)
     return {true, -1};
+  // The scratch memfd has zero length. Clients (e.g. the doorbell window on a
+  // 16K-page host) may mmap at a nonzero offset and store near the end of the
+  // window; a store past EOF SIGBUSes (BUS_ADRERR) since a memfd accepts the
+  // mmap but has no pages past EOF. Give the synthetic node a sparse body
+  // large enough for any window we hand out.
+  if (rocjitsu::libc_passthrough().ftruncate(drm_fd, kDrmScratchBackingSize) != 0) {
+    const int saved_errno = errno;
+    InterposerContext::real().close(drm_fd);
+    errno = saved_errno;
+    return {true, -1};
+  }
 
   InterposerContext::DrmFinalRelease displaced;
   try {
@@ -5778,7 +5793,11 @@ RJ_INTERPOSER_EXPORT int dup2(int oldfd, int newfd) {
   if (!rj_owns_interposer_state()) {
     if (rj_child_refuses_fd(oldfd))
       return -1;
+#if defined(SYS_dup2)
     return static_cast<int>(syscall(SYS_dup2, oldfd, newfd));
+#else
+    return static_cast<int>(syscall(SYS_dup3, oldfd, newfd, 0));
+#endif
   }
   // dup2(fd, fd) is a POSIX no-op that leaves the descriptor live; mutating
   // tracking would drop a still-open ref. Forward without touching tracking.

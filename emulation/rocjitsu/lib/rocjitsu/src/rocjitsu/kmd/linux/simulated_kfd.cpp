@@ -68,6 +68,9 @@ RJ_DIAGNOSTIC_POP
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
 #endif
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x00001000
+#endif
 #ifndef SYS_clone3
 #ifdef __NR_clone3
 #define SYS_clone3 __NR_clone3
@@ -5236,7 +5239,11 @@ void *SimulatedKfd::dispatch_mmap(KfdProcess &proc, void *addr, size_t length, i
       if (source_doorbell_fd < 0) {
         // Local-mode ROCr can request a doorbell mmap without first allocating a
         // KFD doorbell object. Give that path the same persistent shared backing.
-        created_source.reset(create_memory_backing(length));
+        // Guests on large-page hosts (e.g. 16K) must align the mmap offset beyond
+        // 4K, shifting the whole window toward the end of the file; the extra page
+        // of backing keeps that shifted window inside EOF (a zero-length memfd
+        // accepts the mmap but SIGBUSes on the first store past the file end).
+        created_source.reset(create_memory_backing(length + 0x10000));
         if (!created_source)
           return MAP_FAILED;
         source_doorbell_fd = created_source.get();
@@ -6513,6 +6520,17 @@ int SimulatedKfd::alloc_memory_ioctl(KfdProcess &proc, void *arg) {
     if (raw_fd < 0)
       return -errno;
     pending_backing.reset(raw_fd);
+    if (is_doorbell) {
+      // On large-page hosts (e.g. 16K) a doorbell mapping touches the whole
+      // host page containing the 4K window; bytes past a 4K backing EOF
+      // SIGBUS (BUS_ADRERR) on first store. Extend the sparse backing so the
+      // shifted window stays inside EOF, matching the dispatch_mmap fallback
+      // which reserves length + 0x10000.
+      const long host_ps = sysconf(_SC_PAGESIZE);
+      const uint64_t want = allocation_size + static_cast<uint64_t>(host_ps) * 2;
+      if (ftruncate(raw_fd, static_cast<off_t>(want)) != 0)
+        return -errno;
+    }
   }
   constexpr uint32_t kMemoryKinds =
       KFD_IOC_ALLOC_MEM_FLAGS_VRAM | KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_USERPTR;
@@ -7216,6 +7234,7 @@ int SimulatedKfd::map_memory_ioctl(KfdProcess &proc, void *arg) {
   constexpr uint32_t kMemoryTypes =
       KFD_IOC_ALLOC_MEM_FLAGS_VRAM | KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_USERPTR;
   const uint32_t memory_type = alloc.flags & kMemoryTypes;
+  const bool is_doorbell = (alloc.flags & KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL) != 0;
   for (uint32_t i = args->n_success; i < args->n_devices; ++i) {
     uint32_t gpu_id = 0;
     const uint64_t offset = uint64_t{i} * sizeof(gpu_id);
@@ -7227,8 +7246,18 @@ int SimulatedKfd::map_memory_ioctl(KfdProcess &proc, void *arg) {
                                memory_type == KFD_IOC_ALLOC_MEM_FLAGS_USERPTR;
     const GpuDevice *requester = find_gpu(gpu_id);
     const bool known_gpu = requester || (system_memory && gpu_id == 0 && !gpus_.empty());
-    if (!known_gpu || (!system_memory && memory_type != KFD_IOC_ALLOC_MEM_FLAGS_VRAM))
+    if (!known_gpu || (!is_doorbell && !system_memory && memory_type != KFD_IOC_ALLOC_MEM_FLAGS_VRAM))
       return -EINVAL;
+
+    if (is_doorbell) {
+      try {
+        alloc.mapped_device_ids.insert(gpu_id);
+      } catch (const std::bad_alloc &) {
+        return -ENOMEM;
+      }
+      args->n_success = i + 1;
+      continue;
+    }
 
     // A cacheable local grant needs a retained sink before it is visible.
     // UC grants do not leave dirty cache lines; an admitted UC BO cannot be

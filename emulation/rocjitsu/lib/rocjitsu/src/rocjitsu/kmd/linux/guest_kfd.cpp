@@ -647,6 +647,16 @@ bool GuestKfd::ensure_app_fd_locked() {
   const int minted = memfd_create("rocjitsu_guest_kfd", MFD_CLOEXEC);
   if (minted < 0)
     return false;
+  // Applications mmap this fd SHARED as a stand-in for the KFD doorbell page
+  // (typically 4MB). A zero-length memfd accepts the mmap but SIGBUSes on the
+  // first store past the file end (BUS_ADRERR), seen with 16K-page hosts where
+  // the guest retry loop shifts the window by one 4K page. Extend the file so
+  // every offset in that window has backing; memfd pages are sparse, so this
+  // costs nothing until actually written.
+  if (ftruncate(minted, 64 << 20) != 0) {
+    ::close(minted);
+    return false;
+  }
   app_fd_.store(minted, std::memory_order_release);
   return true;
 }

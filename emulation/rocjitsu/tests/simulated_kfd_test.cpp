@@ -3753,4 +3753,44 @@ TEST(GuestKfdWaitPollLoopTest, PollFailureOnAFiniteWaitReportsTheRemainingBudget
   EXPECT_GT(args.timeout, 0u) << "most of the budget was still left";
 }
 
+TEST_F(SimulatedKfdTest, MapMemoryAcceptsDoorbellAllocation) {
+  // ROCr grants a queue's doorbell allocation through KFD_MAP_MEMORY_TO_GPU
+  // during hsa_queue_create. A doorbell allocation carries no VRAM/GTT/USERPTR
+  // type bit, so map_memory_ioctl previously rejected it with -EINVAL and queue
+  // creation intermittently failed.
+  util::StringDiagnostic diagnostic;
+  auto result = create_test_vm(diagnostic.emitter());
+  ASSERT_TRUE(result.succeeded()) << diagnostic.message();
+  auto vm = std::move(result).value();
+  auto *driver = vm.driver();
+  ASSERT_GE(driver->open(), 0);
+  auto process = driver->find_process(driver->local_process_id());
+  ASSERT_NE(process, nullptr);
+  const size_t original_count = process->allocations_.size();
+
+  kfd_ioctl_alloc_memory_of_gpu_args alloc{};
+  alloc.va_addr = 0;
+  alloc.size = 8192;
+  alloc.gpu_id = driver->gpu_id();
+  alloc.flags = KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE;
+  ASSERT_EQ(driver->ioctl(AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc), 0);
+
+  kfd_ioctl_map_memory_to_gpu_args map{};
+  map.handle = alloc.handle;
+  map.n_devices = 1;
+  const uint32_t gpu_id = driver->gpu_id();
+  map.device_ids_array_ptr = reinterpret_cast<uint64_t>(&gpu_id);
+  EXPECT_EQ(driver->ioctl(AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map), 0);
+  EXPECT_EQ(map.n_success, 1u);
+
+  const auto &record = process->allocations_.at(alloc.handle);
+  EXPECT_NE(record.mapped_device_ids.count(gpu_id), 0u);
+
+  kfd_ioctl_free_memory_of_gpu_args freed{};
+  freed.handle = alloc.handle;
+  EXPECT_EQ(driver->ioctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &freed), 0);
+  EXPECT_EQ(process->allocations_.size(), original_count);
+  EXPECT_EQ(driver->close(), 0);
+}
+
 } // namespace
